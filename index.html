@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>Site performance dashboard</title>
+<title>BC5 graduation list</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
@@ -154,7 +154,7 @@
   <aside class="sidebar">
     <div class="brand">
       <div class="mark">E!</div>
-      <div class="txt">Site performance<small>Certification &amp; retention</small></div>
+      <div class="txt">BC5 graduation list<small>Certification &amp; retention</small></div>
     </div>
     <nav class="navlist">
       <button data-view="overview" class="active"><i class="ti ti-layout-dashboard"></i>Overview</button>
@@ -162,7 +162,7 @@
       <button data-view="certificates"><i class="ti ti-certificate"></i>Certificates</button>
       <button data-view="retention"><i class="ti ti-trending-up"></i>Retention</button>
     </nav>
-    <div class="sidebarFoot">Data loads live from your Extract 2 sheet.</div>
+    <div class="sidebarFoot">Data loads live from the grad_list tab.</div>
   </aside>
 
   <main class="content">
@@ -248,7 +248,11 @@
 </div>
 
 <script>
-const JSON_URL = 'https://script.google.com/macros/s/AKfycbyN8ZC3nGlBT4EpX93vjzbCP5dH8-b8oAl6Rf0J42u5XQxak5zuUFkotq1quJpLNekLwg/exec';
+const SHEET_ID  = '1jrDIv1-JF5Nc9vv2v04qFhexfyF1y77L7SCvVFhnokQ';
+const SHEET_TAB = 'grad_list';
+// Paste your Apps Script web app URL (ends in /exec) here. Leave empty to read the sheet directly instead.
+const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbw5ouR3O-aIVO-Z0gRMT36KmWgjySazzzknobVOuyvArQSlZvESxv_rAR7qplWp5EbobQ/exec';
+const REFRESH_MS = 5 * 60 * 1000; // re-pull the sheet every 5 minutes (0 = off)
 
 let RAW = [];
 let selected = new Set();
@@ -275,24 +279,83 @@ function classify(statusRaw){
 function escapeHtml(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function colorFor(cls){ return cls==='green' ? 'var(--green)' : cls==='red' ? 'var(--red)' : 'var(--grey)'; }
 
-async function loadData(){
+// Maps header variants ("Youth Name", "youth-name", "Venue", "class_name"...) onto the field names the dashboard uses.
+const FIELD_ALIASES = {
+  youth_name:['youth_name','youthname','name','full_name','fullname'],
+  youth_id:['youth_id','youthid','id','youth_uid'],
+  gender:['gender','sex'],
+  venue_name:['venue_name','venuename','venue','site','site_name'],
+  className:['classname','class_name','class'],
+  district:['district'],
+  total_lessons_youth:['total_lessons_youth','total_lessons','lessons','lessons_attended'],
+  retention_status:['retention_status','retention'],
+  certification_status:['certification_status','certificate_status','certification','graduation_status','graduation'],
+  active:['active','active_status','status']
+};
+const ALIAS_LOOKUP = {};
+Object.keys(FIELD_ALIASES).forEach(canon=> FIELD_ALIASES[canon].forEach(a=>{ if(!(a in ALIAS_LOOKUP)) ALIAS_LOOKUP[a]=canon; }));
+function normKey(k){ return String(k).trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,''); }
+function normaliseRow(r){
+  const o = {};
+  Object.keys(r).forEach(k=>{
+    const v = (r[k]===undefined||r[k]===null) ? '' : String(r[k]).trim();
+    const canon = ALIAS_LOOKUP[normKey(k)] || ALIAS_LOOKUP[normKey(k).replace(/_/g,'')] || k.trim();
+    if(o[canon]===undefined || o[canon]==='') o[canon] = v;
+  });
+  return o;
+}
+
+// Reads the tab through Google's public "gviz" endpoint. The sheet must be shared as
+// "Anyone with the link can view". A script tag is used so no CORS setup is needed.
+async function fetchFromAppsScript(){
+  const res = await fetch(WEB_APP_URL, {redirect:'follow', cache:'no-store'});
+  if(!res.ok) throw new Error('Server returned status ' + res.status);
+  let json;
+  try{ json = JSON.parse(await res.text()); }
+  catch(e){ throw new Error('The web app did not return JSON. Deploy it with access set to "Anyone".'); }
+  if(json && json.error) throw new Error(json.error);
+  return Array.isArray(json) ? json : [];
+}
+function fetchSheetRows(){
+  if(WEB_APP_URL) return fetchFromAppsScript();
+  return new Promise((resolve,reject)=>{
+    const cb = '__gviz_' + Date.now();
+    const s = document.createElement('script');
+    const timer = setTimeout(()=>{ cleanup(); reject(new Error('Timed out reaching Google Sheets.')); }, 30000);
+    function cleanup(){ clearTimeout(timer); delete window[cb]; s.remove(); }
+    window[cb] = function(resp){
+      cleanup();
+      if(!resp || resp.status!=='ok' || !resp.table){
+        const msg = resp && resp.errors && resp.errors[0] ? resp.errors[0].detailed_message || resp.errors[0].message : 'Unexpected response.';
+        return reject(new Error(msg));
+      }
+      let cols = resp.table.cols.map(c=>c.label || c.id || '');
+      let rows = resp.table.rows.map(r=>(r.c||[]).map(c=> c==null ? '' : (c.f!=null && typeof c.v==='number' ? c.v : (c.v==null ? '' : c.v))));
+      // If Google could not detect a header row, the first data row holds the column names.
+      if(cols.every(c=>!c || /^[A-Z]{1,2}$/.test(c)) && rows.length){ cols = rows[0].map(String); rows = rows.slice(1); }
+      resolve(rows.map(a=>{ const o={}; cols.forEach((h,i)=>{ o[h]=a[i]; }); return o; }));
+    };
+    s.onerror = ()=>{ cleanup(); reject(new Error('Could not reach Google Sheets. Check the sheet is shared as "Anyone with the link can view".')); };
+    s.src = 'https://docs.google.com/spreadsheets/d/' + SHEET_ID + '/gviz/tq?tqx=out:json;responseHandler:' + cb +
+            '&sheet=' + encodeURIComponent(SHEET_TAB) + '&headers=1&_=' + Date.now();
+    document.head.appendChild(s);
+  });
+}
+
+async function loadData(isRefresh){
   const banner = document.getElementById('statusBanner');
   try{
-    const res = await fetch(JSON_URL);
-    if(!res.ok) throw new Error('bad status');
-    const json = await res.json();
-    RAW = (Array.isArray(json) ? json : []).filter(r=>r.youth_id || r.youth_name).map(r=>{
-      const o = {};
-      Object.keys(r).forEach(k=>{ o[k.trim()] = (r[k]===undefined||r[k]===null)?'':String(r[k]).trim(); });
-      return o;
-    });
-    if(!RAW.length) throw new Error('empty');
+    const rows = await fetchSheetRows();
+    RAW = rows.map(normaliseRow).filter(r=>r.youth_id || r.youth_name);
+    if(!RAW.length) throw new Error('The grad_list tab returned no youth records.');
     banner.className = 'statusBanner hidden';
     buildFilterOptions();
     renderAll();
   }catch(err){
+    console.error('Graduation list load failed:', err);
+    if(isRefresh && RAW.length) return; // keep showing the last good data
     banner.className = 'statusBanner error';
-    banner.innerHTML = '<i class="ti ti-alert-triangle"></i><span>Could not load data right now. Check the sheet connection and reload this page.</span>';
+    banner.innerHTML = '<i class="ti ti-alert-triangle"></i><span>Could not load data right now. ' + escapeHtml(err.message || '') + ' Reload this page to try again.</span>';
   }
 }
 
@@ -364,7 +427,7 @@ function aggregateBySite(rows){
     const m = map[key];
     m.youth_count++;
     if(classify(r.certification_status)==='green') m.ready++;
-    if((r.retention_status||'').toLowerCase().includes('retain')) m.retained++;
+    if((r.retention_status||'').trim().toLowerCase()==='retained') m.retained++;
     if((r.active||'').toUpperCase()==='ACTIVE') m.active++;
   });
   return Object.values(map).map(m=>({
@@ -378,7 +441,7 @@ function aggregateBySite(rows){
 function renderKPIs(rows){
   const total = rows.length;
   const ready = rows.filter(r=>classify(r.certification_status)==='green').length;
-  const retained = rows.filter(r=>(r.retention_status||'').toLowerCase().includes('retain')).length;
+  const retained = rows.filter(r=>(r.retention_status||'').trim().toLowerCase()==='retained').length;
   const active = rows.filter(r=>(r.active||'').toUpperCase()==='ACTIVE').length;
   const pct = n => total ? Math.round(n/total*100) : 0;
   document.getElementById('kpiGrid').innerHTML = `
@@ -636,6 +699,7 @@ document.getElementById('btnPrint').addEventListener('click', function(){
 });
 
 loadData();
+if(REFRESH_MS) setInterval(()=>loadData(true), REFRESH_MS);
 </script>
 </body>
 </html>
